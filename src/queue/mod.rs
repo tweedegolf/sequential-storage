@@ -1175,7 +1175,7 @@ mod tests {
             push_stats.take_average(pushes),
             FlashAverageStatsResult {
                 avg_erases: 0.0,
-                avg_reads: 16.864,
+                avg_reads: 13.1764,
                 avg_writes: 3.1252,
                 avg_bytes_read: 105.4112,
                 avg_bytes_written: 60.5008
@@ -1185,7 +1185,7 @@ mod tests {
             peek_stats.take_average(peeks),
             FlashAverageStatsResult {
                 avg_erases: 0.0052,
-                avg_reads: 3.8656,
+                avg_reads: 3.3032,
                 avg_writes: 0.0,
                 avg_bytes_read: 70.4256,
                 avg_bytes_written: 0.0
@@ -1195,7 +1195,7 @@ mod tests {
             pop_stats.take_average(pops),
             FlashAverageStatsResult {
                 avg_erases: 0.0572,
-                avg_reads: 3.7772,
+                avg_reads: 3.2148,
                 avg_writes: 1.0,
                 avg_bytes_read: 69.7184,
                 avg_bytes_written: 8.0
@@ -1266,7 +1266,7 @@ mod tests {
             push_stats.take_average(pushes),
             FlashAverageStatsResult {
                 avg_erases: 0.0,
-                avg_reads: 16.864,
+                avg_reads: 13.1764,
                 avg_writes: 3.1252,
                 avg_bytes_read: 105.4112,
                 avg_bytes_written: 60.5008
@@ -1276,7 +1276,7 @@ mod tests {
             pop_stats.take_average(pops),
             FlashAverageStatsResult {
                 avg_erases: 0.0624,
-                avg_reads: 23.5768,
+                avg_reads: 17.064,
                 avg_writes: 1.0,
                 avg_bytes_read: 180.512,
                 avg_bytes_written: 8.0
