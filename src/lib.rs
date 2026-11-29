@@ -653,7 +653,7 @@ macro_rules! run_with_auto_repair {
     (function = $function:expr, repair = $repair_function:expr) => {{
         let mut repaired = false;
         loop {
-            match $function {
+            match $function.await {
                 Err(Error::Corrupted {
                     #[cfg(feature = "_test")]
                         backtrace: _backtrace,
@@ -664,7 +664,7 @@ macro_rules! run_with_auto_repair {
                         "### Encountered corruption! Repairing now. Originated from:\n{_backtrace:#}"
                     );
                     repaired = true;
-                    $repair_function;
+                    $repair_function.await?;
                 }
                 val => break val,
             }

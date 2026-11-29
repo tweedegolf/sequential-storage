@@ -189,8 +189,8 @@ impl<S: NorFlash, C: CacheImpl<K>, K: Key> MapStorage<K, S, C> {
         search_key: &K,
     ) -> Result<Option<V>, Error<S::Error>> {
         let result = run_with_auto_repair!(
-            function = self.fetch_item_with_location(data_buffer, search_key).await,
-            repair = self.try_repair(data_buffer).await?
+            function = self.fetch_item_with_location(data_buffer, search_key),
+            repair = self.try_repair(data_buffer)
         );
 
         let Some((item, _, item_key_len)) = result? else {
@@ -391,10 +391,8 @@ impl<S: NorFlash, C: CacheImpl<K>, K: Key> MapStorage<K, S, C> {
         item: &V,
     ) -> Result<(), Error<S::Error>> {
         run_with_auto_repair!(
-            function = self
-                .store_item_inner::<dyn Value>(data_buffer, key, item)
-                .await,
-            repair = self.try_repair(data_buffer).await?
+            function = self.store_item_inner::<dyn Value>(data_buffer, key, item),
+            repair = self.try_repair(data_buffer)
         )
     }
 
@@ -412,8 +410,8 @@ impl<S: NorFlash, C: CacheImpl<K>, K: Key> MapStorage<K, S, C> {
         item: &V,
     ) -> Result<(), Error<S::Error>> {
         run_with_auto_repair!(
-            function = self.store_item_inner::<V>(data_buffer, key, item).await,
-            repair = self.try_repair(data_buffer).await?
+            function = self.store_item_inner::<V>(data_buffer, key, item),
+            repair = self.try_repair(data_buffer)
         )
     }
 
@@ -582,8 +580,8 @@ impl<S: NorFlash, C: CacheImpl<K>, K: Key> MapStorage<K, S, C> {
         S: MultiwriteNorFlash,
     {
         run_with_auto_repair!(
-            function = self.remove_item_inner(data_buffer, Some(search_key)).await,
-            repair = self.try_repair(data_buffer).await?
+            function = self.remove_item_inner(data_buffer, Some(search_key)),
+            repair = self.try_repair(data_buffer)
         )
     }
 
@@ -602,8 +600,8 @@ impl<S: NorFlash, C: CacheImpl<K>, K: Key> MapStorage<K, S, C> {
         S: MultiwriteNorFlash,
     {
         run_with_auto_repair!(
-            function = self.remove_item_inner(data_buffer, None).await,
-            repair = self.try_repair(data_buffer).await?
+            function = self.remove_item_inner(data_buffer, None),
+            repair = self.try_repair(data_buffer)
         )
     }
 
@@ -771,7 +769,7 @@ impl<S: NorFlash, C: CacheImpl<K>, K: Key> MapStorage<K, S, C> {
         // Get the first page index.
         // The first page used by the map is the next page of the `PartialOpen` page or the last `Closed` page
         let first_page = run_with_auto_repair!(
-            function = {
+            function = async {
                 match self
                     .inner
                     .find_first_page(0, PageState::PartialOpen)
@@ -814,7 +812,7 @@ impl<S: NorFlash, C: CacheImpl<K>, K: Key> MapStorage<K, S, C> {
                     }
                 }
             },
-            repair = self.try_repair(data_buffer).await?
+            repair = self.try_repair(data_buffer)
         )?;
 
         let current_iter = self.inner.iter_page_items(first_page);
