@@ -166,8 +166,8 @@ impl<S: NorFlash, C: CacheImpl<()>> QueueStorage<S, C> {
         allow_overwrite_old_data: bool,
     ) -> Result<(), Error<S::Error>> {
         run_with_auto_repair!(
-            function = self.push_inner(data, allow_overwrite_old_data).await,
-            repair = self.try_repair().await?
+            function = self.push_inner(data, allow_overwrite_old_data),
+            repair = self.try_repair()
         )
     }
 
@@ -332,8 +332,8 @@ impl<S: NorFlash, C: CacheImpl<()>> QueueStorage<S, C> {
     /// If there is no space left, `None` is returned.
     pub async fn find_max_fit(&mut self) -> Result<Option<u32>, Error<S::Error>> {
         run_with_auto_repair!(
-            function = self.find_max_fit_inner().await,
-            repair = self.try_repair().await?
+            function = self.find_max_fit_inner(),
+            repair = self.try_repair()
         )
     }
 
@@ -403,8 +403,8 @@ impl<S: NorFlash, C: CacheImpl<()>> QueueStorage<S, C> {
     /// So unless you're tracking all this, the returned number should only be used as a rough indication.
     pub async fn space_left(&mut self) -> Result<u32, Error<S::Error>> {
         run_with_auto_repair!(
-            function = self.space_left_inner().await,
-            repair = self.try_repair().await?
+            function = self.space_left_inner(),
+            repair = self.try_repair()
         )
     }
 
@@ -634,8 +634,8 @@ enum NextAddress {
 impl<'s, S: NorFlash, C: CacheImpl<()>> QueueIterator<'s, S, C> {
     async fn new(storage: &'s mut QueueStorage<S, C>) -> Result<Self, Error<S::Error>> {
         let start_address = run_with_auto_repair!(
-            function = storage.find_start_address().await,
-            repair = storage.try_repair().await?
+            function = storage.find_start_address(),
+            repair = storage.try_repair()
         )?;
 
         let oldest_page = match start_address {
@@ -669,8 +669,8 @@ impl<'s, S: NorFlash, C: CacheImpl<()>> QueueIterator<'s, S, C> {
         }
 
         let value = run_with_auto_repair!(
-            function = self.next_inner(data_buffer).await,
-            repair = self.storage.try_repair().await?
+            function = self.next_inner(data_buffer),
+            repair = self.storage.try_repair()
         );
 
         match value {
