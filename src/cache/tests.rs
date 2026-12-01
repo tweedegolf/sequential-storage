@@ -57,7 +57,7 @@ mod queue_tests {
             run_test(&mut cache).await,
             FlashStatsResult {
                 erases: 149,
-                reads: 68111,
+                reads: 68070,
                 writes: 6299,
                 bytes_read: 554314,
                 bytes_written: 53299
