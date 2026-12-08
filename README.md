@@ -167,3 +167,5 @@ This way only the newest data can be read without going over everything that's o
 
 A bookmark only lives in RAM and nothing about it is stored in flash.
 It stops being valid when the page it is on gets erased. The queue counts the pages it erases, so this is detected when the bookmark is used.
+To also detect a bookmark being used on a different queue instance, every queue that gives out a bookmark gets a unique id from an atomic counter.
+On targets without atomic CAS the bookmarks are only available with the `portable-atomic` feature.

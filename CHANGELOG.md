@@ -11,6 +11,7 @@
 - Added `QueueIterator::bookmark` and `QueueBookmark::iter` so iteration over the queue can be continued after the queue has been used in between
 - Added `QueueStorage::tail` to get a bookmark at the end of the queue, for iterating over only the items that are pushed after it
 - Added `QueueBookmark::previous_page_start` to get a bookmark at the last page start before it, for iterating over the newest items without starting at the oldest
+- On targets without atomic CAS (e.g. thumbv6m, riscv32imc) the queue bookmarks are only available with the new `portable-atomic` feature
 
 ## 8.0.2 - 01-10-26
 

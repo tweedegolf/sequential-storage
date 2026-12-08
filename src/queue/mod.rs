@@ -131,9 +131,14 @@ pub enum QueueConfigError {
 /// );
 /// # });
 /// ```
+#[cfg_attr(
+    not(any(target_has_atomic = "32", feature = "portable-atomic")),
+    allow(dead_code)
+)]
 pub struct QueueStorage<S: NorFlash, C: CacheImpl<()>> {
     inner: GenericStorage<S, C, ()>,
     pages_invalidated: u32,
+    id: u32,
 }
 
 impl<S: NorFlash, C: CacheImpl<()>> QueueStorage<S, C> {
@@ -151,6 +156,7 @@ impl<S: NorFlash, C: CacheImpl<()>> QueueStorage<S, C> {
                 _phantom: PhantomData,
             },
             pages_invalidated: 0,
+            id: 0,
         }
     }
 
@@ -277,10 +283,14 @@ impl<S: NorFlash, C: CacheImpl<()>> QueueStorage<S, C> {
     /// Get a bookmark at the end of the queue.
     ///
     /// Iterating from it with [`QueueBookmark::iter`] only gives the items that are pushed after this call.
+    ///
+    /// On targets without atomic CAS this is only available with the `portable-atomic` feature.
+    #[cfg(any(target_has_atomic = "32", feature = "portable-atomic"))]
     pub async fn tail(&mut self) -> Result<QueueBookmark<S, C>, Error<S::Error>> {
         run_with_auto_repair!(function = self.tail_inner(), repair = self.try_repair())
     }
 
+    #[cfg(any(target_has_atomic = "32", feature = "portable-atomic"))]
     async fn tail_inner(&mut self) -> Result<QueueBookmark<S, C>, Error<S::Error>> {
         if self.inner.cache.is_dirty() {
             self.inner.cache.invalidate_cache_state();
@@ -318,8 +328,25 @@ impl<S: NorFlash, C: CacheImpl<()>> QueueStorage<S, C> {
             previous_item_states: PreviousItemStates::Unpopped,
             oldest_page,
             pages_invalidated: self.pages_invalidated,
+            storage_id: self.id(),
             _phantom: PhantomData,
         })
+    }
+
+    #[cfg(any(target_has_atomic = "32", feature = "portable-atomic"))]
+    fn id(&mut self) -> u32 {
+        #[cfg(target_has_atomic = "32")]
+        use core::sync::atomic::{AtomicU32, Ordering};
+        #[cfg(not(target_has_atomic = "32"))]
+        use portable_atomic::{AtomicU32, Ordering};
+
+        static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
+        if self.id == 0 {
+            self.id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        }
+
+        self.id
     }
 
     /// Peek at the oldest data.
@@ -678,6 +705,10 @@ enum PreviousItemStates {
 }
 
 /// An iterator-like interface for peeking into data stored in flash with the option to pop it.
+#[cfg_attr(
+    not(any(target_has_atomic = "32", feature = "portable-atomic")),
+    allow(dead_code)
+)]
 pub struct QueueIterator<'s, S: NorFlash, C: CacheImpl<()>> {
     storage: &'s mut QueueStorage<S, C>,
     next_address: NextAddress,
@@ -725,6 +756,7 @@ impl<'s, S: NorFlash, C: CacheImpl<()>> QueueIterator<'s, S, C> {
 
     /// Create a [QueueBookmark] at the iterator's current position, allowing you to start iterating here
     /// later with [QueueBookmark::iter].
+    #[cfg(any(target_has_atomic = "32", feature = "portable-atomic"))]
     #[must_use]
     pub fn bookmark(&mut self) -> QueueBookmark<S, C> {
         let next_address = match (self.next_address, self.stopped_at_address) {
@@ -745,6 +777,7 @@ impl<'s, S: NorFlash, C: CacheImpl<()>> QueueIterator<'s, S, C> {
             previous_item_states: self.previous_item_states,
             oldest_page: self.oldest_page,
             pages_invalidated: self.storage.pages_invalidated,
+            storage_id: self.storage.id(),
             _phantom: PhantomData,
         }
     }
@@ -895,15 +928,19 @@ impl<'s, S: NorFlash, C: CacheImpl<()>> QueueIterator<'s, S, C> {
 /// If the page that the bookmark points to is erased, the bookmark becomes invalid and all functions
 /// will return the error [`BookmarkError::Invalid`],
 ///
-/// Bookmarks are specific to each [`QueueStorage`] instance.
+/// Bookmarks are specific to each [`QueueStorage`] instance. Passing in the wrong `storage` argument will return
+/// the error [`BookmarkError::WrongStorage`].
+#[cfg(any(target_has_atomic = "32", feature = "portable-atomic"))]
 pub struct QueueBookmark<S: NorFlash, C: CacheImpl<()>> {
     next_address: NextAddress,
     previous_item_states: PreviousItemStates,
     oldest_page: usize,
     pages_invalidated: u32,
+    storage_id: u32,
     _phantom: PhantomData<fn() -> (S, C)>,
 }
 
+#[cfg(any(target_has_atomic = "32", feature = "portable-atomic"))]
 impl<S: NorFlash, C: CacheImpl<()>> Clone for QueueBookmark<S, C> {
     fn clone(&self) -> Self {
         Self {
@@ -911,11 +948,13 @@ impl<S: NorFlash, C: CacheImpl<()>> Clone for QueueBookmark<S, C> {
             previous_item_states: self.previous_item_states,
             oldest_page: self.oldest_page,
             pages_invalidated: self.pages_invalidated,
+            storage_id: self.storage_id,
             _phantom: PhantomData,
         }
     }
 }
 
+#[cfg(any(target_has_atomic = "32", feature = "portable-atomic"))]
 impl<S: NorFlash, C: CacheImpl<()>> Debug for QueueBookmark<S, C> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("QueueBookmark")
@@ -924,6 +963,7 @@ impl<S: NorFlash, C: CacheImpl<()>> Debug for QueueBookmark<S, C> {
     }
 }
 
+#[cfg(any(target_has_atomic = "32", feature = "portable-atomic"))]
 impl<S: NorFlash, C: CacheImpl<()>> QueueBookmark<S, C> {
     /// Start iterating from the bookmark's position.
     ///
@@ -977,6 +1017,7 @@ impl<S: NorFlash, C: CacheImpl<()>> QueueBookmark<S, C> {
             previous_item_states: PreviousItemStates::Unpopped,
             oldest_page,
             pages_invalidated: storage.pages_invalidated,
+            storage_id: self.storage_id,
             _phantom: PhantomData,
         }))
     }
@@ -985,6 +1026,10 @@ impl<S: NorFlash, C: CacheImpl<()>> QueueBookmark<S, C> {
         &self,
         storage: &QueueStorage<S, C>,
     ) -> Result<(usize, usize), BookmarkError> {
+        if storage.id != self.storage_id {
+            return Err(BookmarkError::WrongStorage);
+        }
+
         let page_count = storage.inner.page_count().get();
         let current_page = match self.next_address {
             NextAddress::Address(address) => {
@@ -1010,11 +1055,14 @@ impl<S: NorFlash, C: CacheImpl<()>> QueueBookmark<S, C> {
 }
 
 /// Error for [`QueueBookmark::iter`] and [`QueueBookmark::previous_page_start`]
+#[cfg(any(target_has_atomic = "32", feature = "portable-atomic"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum BookmarkError {
     /// This bookmark is no longer valid as it points to data that has been erased.
     Invalid,
+    /// The storage provided is not the same instance that the bookmark was created on.
+    WrongStorage,
 }
 
 /// An entry in the iteration over the queue flash
@@ -2179,5 +2227,69 @@ mod tests {
         );
         assert!(page_1.previous_page_start(&storage).unwrap().is_none());
         assert!(page_2.previous_page_start(&storage).unwrap().is_some());
+    }
+
+    #[test]
+    async fn bookmark_wrong_storage_after_recreate() {
+        let mut storage = QueueStorage::new(
+            MockFlashBig::new(WriteCountCheck::Twice, None, true),
+            const { QueueConfig::new(0x000..0x1000) },
+            Cache::new_uncached(),
+        );
+
+        let bookmark = storage.iter().await.unwrap().bookmark();
+
+        let (flash, cache) = storage.destroy();
+        let mut storage =
+            QueueStorage::new(flash, const { QueueConfig::new(0x000..0x1000) }, cache);
+
+        assert_eq!(
+            bookmark.iter(&mut storage).unwrap_err(),
+            BookmarkError::WrongStorage
+        );
+
+        let bookmark = storage.iter().await.unwrap().bookmark();
+        assert!(bookmark.iter(&mut storage).is_ok());
+    }
+
+    #[test]
+    async fn bookmark_wrong_storage_other_instance() {
+        let mut storage_a = QueueStorage::new(
+            MockFlashBig::new(WriteCountCheck::Twice, None, true),
+            const { QueueConfig::new(0x000..0x1000) },
+            Cache::new_uncached(),
+        );
+        let mut storage_b = QueueStorage::new(
+            MockFlashBig::new(WriteCountCheck::Twice, None, true),
+            const { QueueConfig::new(0x000..0x1000) },
+            Cache::new_uncached(),
+        );
+
+        let bookmark_a = storage_a.iter().await.unwrap().bookmark();
+        assert_eq!(
+            bookmark_a.iter(&mut storage_b).unwrap_err(),
+            BookmarkError::WrongStorage
+        );
+
+        let tail_a = storage_a.tail().await.unwrap();
+        assert_eq!(
+            tail_a.iter(&mut storage_b).unwrap_err(),
+            BookmarkError::WrongStorage
+        );
+        assert_eq!(
+            tail_a.previous_page_start(&storage_b).err(),
+            Some(BookmarkError::WrongStorage)
+        );
+
+        let bookmark_a = storage_a.iter().await.unwrap().bookmark();
+        let bookmark_b = storage_b.iter().await.unwrap().bookmark();
+        assert_eq!(
+            bookmark_a.iter(&mut storage_b).unwrap_err(),
+            BookmarkError::WrongStorage
+        );
+        assert_eq!(
+            bookmark_b.iter(&mut storage_a).unwrap_err(),
+            BookmarkError::WrongStorage
+        );
     }
 }
