@@ -287,6 +287,7 @@ fn fuzz(ops: Input, cache: impl CacheImpl<()> + Debug) {
                 let (mut iterator, start) = match from_bookmark {
                     Some(index) => match bookmarks[index].0.iter(&mut storage) {
                         Ok(iterator) => (iterator, order.len() - bookmarks[index].1),
+                        Err(BookmarkError::WrongStorage) => unreachable!(),
                         Err(BookmarkError::Invalid) => {
                             bookmarks.swap_remove(index);
                             continue;
@@ -453,6 +454,7 @@ fn fuzz(ops: Input, cache: impl CacheImpl<()> + Debug) {
                 let page_start = match bookmarks[index].0.previous_page_start(&storage) {
                     Ok(Some(page_start)) => page_start,
                     Ok(None) => continue,
+                    Err(BookmarkError::WrongStorage) => unreachable!(),
                     Err(BookmarkError::Invalid) => {
                         bookmarks.swap_remove(index);
                         continue;
