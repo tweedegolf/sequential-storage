@@ -133,6 +133,7 @@ pub enum QueueConfigError {
 /// ```
 pub struct QueueStorage<S: NorFlash, C: CacheImpl<()>> {
     inner: GenericStorage<S, C, ()>,
+    pages_invalidated: u32,
 }
 
 impl<S: NorFlash, C: CacheImpl<()>> QueueStorage<S, C> {
@@ -149,6 +150,7 @@ impl<S: NorFlash, C: CacheImpl<()>> QueueStorage<S, C> {
                 cache,
                 _phantom: PhantomData,
             },
+            pages_invalidated: 0,
         }
     }
 
@@ -231,7 +233,7 @@ impl<S: NorFlash, C: CacheImpl<()>> QueueStorage<S, C> {
                         return Err(Error::FullStorage);
                     }
 
-                    self.inner.open_page(next_page).await?;
+                    self.open_oldest_page(next_page).await?;
                     if !single_page {
                         self.inner.close_page(current_page).await?;
                     }
@@ -270,6 +272,54 @@ impl<S: NorFlash, C: CacheImpl<()>> QueueStorage<S, C> {
     pub async fn iter(&mut self) -> Result<QueueIterator<'_, S, C>, Error<S::Error>> {
         // Note: Corruption repair is done in these functions already
         QueueIterator::new(self).await
+    }
+
+    /// Get a bookmark at the end of the queue.
+    ///
+    /// Iterating from it with [`QueueBookmark::iter`] only gives the items that are pushed after this call.
+    pub async fn tail(&mut self) -> Result<QueueBookmark<S, C>, Error<S::Error>> {
+        run_with_auto_repair!(function = self.tail_inner(), repair = self.try_repair())
+    }
+
+    async fn tail_inner(&mut self) -> Result<QueueBookmark<S, C>, Error<S::Error>> {
+        if self.inner.cache.is_dirty() {
+            self.inner.cache.invalidate_cache_state();
+        }
+
+        let youngest_page = self.find_youngest_page().await?;
+        let oldest_page = self
+            .inner
+            .find_first_page(youngest_page, PageState::Closed)
+            .await?
+            .unwrap_or(youngest_page);
+
+        let page_data_start_address = self.inner.page_data_start_address(youngest_page);
+        let page_data_end_address = self.inner.page_data_end_address(youngest_page);
+
+        let next_item_address = match self.inner.cache.first_item_after_written(youngest_page) {
+            Some(next_item_address) => next_item_address,
+            None => {
+                ItemHeaderIter::new(
+                    self.inner
+                        .cache
+                        .first_item_after_erased(youngest_page)
+                        .unwrap_or(page_data_start_address),
+                    page_data_end_address,
+                )
+                .traverse(&mut self.inner.flash, |_, _| true)
+                .await?
+                .1
+            }
+        };
+
+        self.inner.cache.unmark_dirty();
+        Ok(QueueBookmark {
+            next_address: NextAddress::Address(next_item_address),
+            previous_item_states: PreviousItemStates::Unpopped,
+            oldest_page,
+            pages_invalidated: self.pages_invalidated,
+            _phantom: PhantomData,
+        })
     }
 
     /// Peek at the oldest data.
@@ -533,8 +583,23 @@ impl<S: NorFlash, C: CacheImpl<()>> QueueStorage<S, C> {
     /// erase the flash range.
     async fn try_repair(&mut self) -> Result<(), Error<S::Error>> {
         self.inner.cache.invalidate_cache_state();
+        self.pages_invalidated = self
+            .pages_invalidated
+            .wrapping_add(self.inner.page_count().get() as u32);
 
         self.inner.try_general_repair().await?;
+        Ok(())
+    }
+
+    async fn open_oldest_page(&mut self, page_index: usize) -> Result<(), Error<S::Error>> {
+        let page_count = self.inner.page_count().get() as u32;
+
+        // Bookmarks assume that every count is a page that has really been erased.
+        // If the erase fails or is cancelled we don't know if it has, so everything stays invalidated until it has succeeded.
+        self.pages_invalidated = self.pages_invalidated.wrapping_add(page_count);
+        self.inner.open_page(page_index).await?;
+        self.pages_invalidated = self.pages_invalidated.wrapping_sub(page_count - 1);
+
         Ok(())
     }
 
@@ -558,6 +623,9 @@ impl<S: NorFlash, C: CacheImpl<()>> QueueStorage<S, C> {
     ///
     /// This is just a thin helper function as it just calls the flash's erase function.
     pub fn erase_all(&mut self) -> impl Future<Output = Result<(), Error<S::Error>>> {
+        self.pages_invalidated = self
+            .pages_invalidated
+            .wrapping_add(self.inner.page_count().get() as u32);
         self.inner.erase_all()
     }
 
@@ -615,6 +683,7 @@ pub struct QueueIterator<'s, S: NorFlash, C: CacheImpl<()>> {
     next_address: NextAddress,
     previous_item_states: PreviousItemStates,
     oldest_page: usize,
+    stopped_at_address: Option<u32>,
 }
 
 impl<S: NorFlash, C: CacheImpl<()>> Debug for QueueIterator<'_, S, C> {
@@ -650,7 +719,34 @@ impl<'s, S: NorFlash, C: CacheImpl<()>> QueueIterator<'s, S, C> {
             next_address: start_address,
             previous_item_states: PreviousItemStates::AllPopped,
             oldest_page,
+            stopped_at_address: None,
         })
+    }
+
+    /// Create a [QueueBookmark] at the iterator's current position, allowing you to start iterating here
+    /// later with [QueueBookmark::iter].
+    #[must_use]
+    pub fn bookmark(&mut self) -> QueueBookmark<S, C> {
+        let next_address = match (self.next_address, self.stopped_at_address) {
+            (NextAddress::PageAfter(page), Some(address))
+                if page
+                    == calculate_page_index::<S>(
+                        self.storage.inner.flash_range.clone(),
+                        address,
+                    ) =>
+            {
+                NextAddress::Address(address)
+            }
+            (next_address, _) => next_address,
+        };
+
+        QueueBookmark {
+            next_address,
+            previous_item_states: self.previous_item_states,
+            oldest_page: self.oldest_page,
+            pages_invalidated: self.storage.pages_invalidated,
+            _phantom: PhantomData,
+        }
     }
 
     /// Get the next entry.
@@ -716,7 +812,8 @@ impl<'s, S: NorFlash, C: CacheImpl<()>> QueueIterator<'s, S, C> {
                     // If we know all those items were popped, we can proactively open the previous page
                     // This is amazing for performance
                     if self.previous_item_states == PreviousItemStates::AllPopped {
-                        self.storage.inner.open_page(previous_page).await?;
+                        self.storage.open_oldest_page(previous_page).await?;
+                        self.oldest_page = next_page;
                     }
 
                     let current_address = self.storage.inner.page_data_start_address(next_page);
@@ -736,12 +833,12 @@ impl<'s, S: NorFlash, C: CacheImpl<()>> QueueIterator<'s, S, C> {
             // Search for the first item with data
             let mut it = ItemHeaderIter::new(current_address, page_data_end_address);
             // No need to worry about cache here since that has been dealt with at the creation of this iterator
-            if let (Some(found_item_header), found_item_address) = it
+            let (found_item_header, found_item_address) = it
                 .traverse(&mut self.storage.inner.flash, |header, _| {
                     header.crc.is_none()
                 })
-                .await?
-            {
+                .await?;
+            if let Some(found_item_header) = found_item_header {
                 let maybe_item = found_item_header
                     .read_item(
                         &mut self.storage.inner.flash,
@@ -786,10 +883,118 @@ impl<'s, S: NorFlash, C: CacheImpl<()>> QueueIterator<'s, S, C> {
                     }
                 }
             } else {
+                self.stopped_at_address = Some(found_item_address);
                 self.next_address = NextAddress::PageAfter(current_page);
             }
         }
     }
+}
+
+/// A position in the queue, made with [`QueueIterator::bookmark`] or [`QueueStorage::tail`].
+///
+/// If the page that the bookmark points to is erased, the bookmark becomes invalid and all functions
+/// will return the error [`BookmarkError::Invalid`],
+///
+/// Bookmarks are specific to each [`QueueStorage`] instance.
+pub struct QueueBookmark<S: NorFlash, C: CacheImpl<()>> {
+    next_address: NextAddress,
+    previous_item_states: PreviousItemStates,
+    oldest_page: usize,
+    pages_invalidated: u32,
+    _phantom: PhantomData<fn() -> (S, C)>,
+}
+
+impl<S: NorFlash, C: CacheImpl<()>> QueueBookmark<S, C> {
+    /// Start iterating from the bookmark's position.
+    ///
+    /// Returns the errors
+    /// - [`BookmarkError::Invalid`] when the bookmark itself is invalid
+    pub fn iter<'s>(
+        &self,
+        storage: &'s mut QueueStorage<S, C>,
+    ) -> Result<QueueIterator<'s, S, C>, BookmarkError> {
+        let (_, oldest_page) = self.current_and_oldest_page(storage)?;
+
+        Ok(QueueIterator {
+            storage,
+            next_address: self.next_address,
+            previous_item_states: self.previous_item_states,
+            oldest_page,
+            stopped_at_address: None,
+        })
+    }
+
+    /// Get a bookmark pointing to the last page start that comes before this bookmark.
+    ///
+    /// For a bookmark that is somewhere on a page, this is the start of that same page.
+    /// For a bookmark that is at the start of a page, this is the start of the page before it.
+    /// [None] if this bookmark is at the start of the oldest page.
+    ///
+    /// Returns the errors
+    /// - [`BookmarkError::Invalid`] when the bookmark itself is invalid
+    pub fn previous_page_start(
+        &self,
+        storage: &QueueStorage<S, C>,
+    ) -> Result<Option<Self>, BookmarkError> {
+        let (current_page, oldest_page) = self.current_and_oldest_page(storage)?;
+
+        let current_page_start = storage.inner.page_data_start_address(current_page);
+        let is_at_page_start = matches!(
+            self.next_address,
+            NextAddress::Address(address) if address == current_page_start
+        );
+
+        let page = if !is_at_page_start {
+            current_page
+        } else if current_page != oldest_page {
+            storage.inner.previous_page(current_page)
+        } else {
+            return Ok(None);
+        };
+
+        Ok(Some(Self {
+            next_address: NextAddress::Address(storage.inner.page_data_start_address(page)),
+            previous_item_states: PreviousItemStates::Unpopped,
+            oldest_page,
+            pages_invalidated: storage.pages_invalidated,
+            _phantom: PhantomData,
+        }))
+    }
+
+    fn current_and_oldest_page(
+        &self,
+        storage: &QueueStorage<S, C>,
+    ) -> Result<(usize, usize), BookmarkError> {
+        let page_count = storage.inner.page_count().get();
+        let current_page = match self.next_address {
+            NextAddress::Address(address) => {
+                calculate_page_index::<S>(storage.inner.flash_range.clone(), address)
+            }
+            NextAddress::PageAfter(page) => page,
+        };
+
+        let pages_ahead_of_oldest = (current_page + page_count - self.oldest_page) % page_count;
+        let pages_invalidated_since = storage
+            .pages_invalidated
+            .wrapping_sub(self.pages_invalidated) as usize;
+
+        if pages_invalidated_since > pages_ahead_of_oldest {
+            return Err(BookmarkError::Invalid);
+        }
+
+        Ok((
+            current_page,
+            (self.oldest_page + pages_invalidated_since) % page_count,
+        ))
+    }
+}
+
+/// Error for [`QueueBookmark::iter`] and [`QueueBookmark::previous_page_start`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum BookmarkError {
+    /// This bookmark is no longer valid as it points to data that has been erased.
+    Invalid,
 }
 
 /// An entry in the iteration over the queue flash
@@ -1390,5 +1595,569 @@ mod tests {
             );
             assert_eq!(storage.peek(&mut buf).await.unwrap(), None);
         }
+    }
+
+    #[test]
+    async fn bookmark_finds_pushed_items() {
+        let mut storage = QueueStorage::new(
+            MockFlashBig::new(WriteCountCheck::Twice, None, true),
+            const { QueueConfig::new(0x000..0x1000) },
+            Cache::new_uncached(),
+        );
+        let mut data_buffer = AlignedBuf([0; 1024]);
+
+        let mut iterator = storage.iter().await.unwrap();
+        let mut bookmark = iterator.bookmark();
+
+        for i in 0..100u8 {
+            storage.push(&AlignedBuf([i; 20]), false).await.unwrap();
+
+            let mut iterator = bookmark.iter(&mut storage).unwrap();
+            assert_eq!(
+                &*iterator.next(&mut data_buffer).await.unwrap().unwrap(),
+                &[i; 20]
+            );
+            assert!(iterator.next(&mut data_buffer).await.unwrap().is_none());
+            bookmark = iterator.bookmark();
+        }
+
+        let mut iterator = storage.iter().await.unwrap();
+        for i in 0..100u8 {
+            assert_eq!(
+                &*iterator.next(&mut data_buffer).await.unwrap().unwrap(),
+                &[i; 20]
+            );
+        }
+        assert!(iterator.next(&mut data_buffer).await.unwrap().is_none());
+    }
+
+    #[test]
+    async fn bookmark_invalid_when_reached() {
+        let mut storage = QueueStorage::new(
+            MockFlashBig::new(WriteCountCheck::Twice, None, true),
+            const { QueueConfig::new(0x000..0x1000) },
+            Cache::new_uncached(),
+        );
+        let mut data_buffer = AlignedBuf([0; 1024]);
+
+        let item = |i: u8| AlignedBuf([i; 1000]);
+
+        for i in 0..4 {
+            storage.push(&item(i), false).await.unwrap();
+        }
+
+        let mut iterator = storage.iter().await.unwrap();
+        for i in 0..3 {
+            assert_eq!(
+                &*iterator.next(&mut data_buffer).await.unwrap().unwrap(),
+                &item(i)[..]
+            );
+        }
+        let bookmark = iterator.bookmark();
+
+        storage.push(&item(4), true).await.unwrap();
+        storage.push(&item(5), true).await.unwrap();
+
+        let mut iterator = bookmark.iter(&mut storage).unwrap();
+        for i in 3..6 {
+            assert_eq!(
+                &*iterator.next(&mut data_buffer).await.unwrap().unwrap(),
+                &item(i)[..]
+            );
+        }
+        assert!(iterator.next(&mut data_buffer).await.unwrap().is_none());
+
+        let bookmark = iterator.bookmark();
+        for i in 6..9 {
+            storage.push(&item(i), true).await.unwrap();
+        }
+        let mut iterator = bookmark.iter(&mut storage).unwrap();
+        for i in 6..9 {
+            assert_eq!(
+                &*iterator.next(&mut data_buffer).await.unwrap().unwrap(),
+                &item(i)[..]
+            );
+        }
+        assert!(iterator.next(&mut data_buffer).await.unwrap().is_none());
+
+        let bookmark = iterator.bookmark();
+        for i in 9..13 {
+            storage.push(&item(i), true).await.unwrap();
+        }
+        assert_eq!(
+            bookmark.iter(&mut storage).unwrap_err(),
+            BookmarkError::Invalid
+        );
+    }
+
+    #[test]
+    async fn bookmark_invalid_after_erase_all() {
+        let mut storage = QueueStorage::new(
+            MockFlashBig::new(WriteCountCheck::Twice, None, true),
+            const { QueueConfig::new(0x000..0x1000) },
+            Cache::new_uncached(),
+        );
+        let mut data_buffer = AlignedBuf([0; 1024]);
+
+        storage.push(&AlignedBuf([0; 20]), false).await.unwrap();
+
+        let mut iterator = storage.iter().await.unwrap();
+        iterator.next(&mut data_buffer).await.unwrap().unwrap();
+        let bookmark = iterator.bookmark();
+
+        storage.erase_all().await.unwrap();
+        storage.push(&AlignedBuf([1; 20]), false).await.unwrap();
+
+        assert_eq!(
+            bookmark.iter(&mut storage).unwrap_err(),
+            BookmarkError::Invalid
+        );
+    }
+
+    #[test]
+    async fn bookmark_does_not_erase_reused_page() {
+        let mut storage = QueueStorage::new(
+            MockFlashBig::new(WriteCountCheck::Twice, None, true),
+            const { QueueConfig::new(0x000..0x1000) },
+            Cache::new_uncached(),
+        );
+        let mut data_buffer = AlignedBuf([0; 1024]);
+
+        let item = |i: u8| AlignedBuf([i; 1000]);
+
+        for i in 0..4 {
+            storage.push(&item(i), false).await.unwrap();
+        }
+
+        let mut iterator = storage.iter().await.unwrap();
+        iterator
+            .next(&mut data_buffer)
+            .await
+            .unwrap()
+            .unwrap()
+            .pop()
+            .await
+            .unwrap();
+        let bookmark = iterator.bookmark();
+
+        storage.push(&item(4), false).await.unwrap();
+
+        assert_eq!(
+            bookmark.iter(&mut storage).unwrap_err(),
+            BookmarkError::Invalid
+        );
+
+        let mut iterator = storage.iter().await.unwrap();
+        for i in 1..5 {
+            assert_eq!(
+                &*iterator.next(&mut data_buffer).await.unwrap().unwrap(),
+                &item(i)[..]
+            );
+        }
+        assert!(iterator.next(&mut data_buffer).await.unwrap().is_none());
+    }
+
+    #[test]
+    async fn bookmark_reused_after_iterating_past_it() {
+        let mut storage = QueueStorage::new(
+            MockFlashBig::new(WriteCountCheck::Twice, None, true),
+            const { QueueConfig::new(0x000..0x1000) },
+            Cache::new_uncached(),
+        );
+        let mut data_buffer = AlignedBuf([0; 1024]);
+
+        for i in 0..4u8 {
+            storage.push(&AlignedBuf([i; 20]), false).await.unwrap();
+        }
+
+        let mut iterator = storage.iter().await.unwrap();
+        iterator.next(&mut data_buffer).await.unwrap().unwrap();
+        let bookmark = iterator.bookmark();
+
+        iterator.next(&mut data_buffer).await.unwrap().unwrap();
+        iterator
+            .next(&mut data_buffer)
+            .await
+            .unwrap()
+            .unwrap()
+            .pop()
+            .await
+            .unwrap();
+
+        for _ in 0..2 {
+            let mut iterator = bookmark.iter(&mut storage).unwrap();
+            for i in [1, 3] {
+                assert_eq!(
+                    &*iterator.next(&mut data_buffer).await.unwrap().unwrap(),
+                    &[i; 20]
+                );
+            }
+            assert!(iterator.next(&mut data_buffer).await.unwrap().is_none());
+        }
+    }
+
+    #[test]
+    async fn multiple_bookmarks_invalidated_one_by_one() {
+        let mut storage = QueueStorage::new(
+            MockFlashBig::new(WriteCountCheck::Twice, None, true),
+            const { QueueConfig::new(0x000..0x1000) },
+            Cache::new_uncached(),
+        );
+        let mut data_buffer = AlignedBuf([0; 1024]);
+
+        let item = |i: u8| AlignedBuf([i; 1000]);
+
+        for i in 0..4 {
+            storage.push(&item(i), false).await.unwrap();
+        }
+
+        let mut iterator = storage.iter().await.unwrap();
+        iterator.next(&mut data_buffer).await.unwrap().unwrap();
+        let bookmark_page_0 = iterator.bookmark();
+        iterator.next(&mut data_buffer).await.unwrap().unwrap();
+        let bookmark_page_1 = iterator.bookmark();
+        iterator.next(&mut data_buffer).await.unwrap().unwrap();
+        let bookmark_page_2 = iterator.bookmark();
+
+        for (bookmark, expected_items) in [
+            (&bookmark_page_0, 1..4),
+            (&bookmark_page_1, 2..4),
+            (&bookmark_page_2, 3..4),
+        ] {
+            let mut iterator = bookmark.iter(&mut storage).unwrap();
+            for i in expected_items {
+                assert_eq!(
+                    &*iterator.next(&mut data_buffer).await.unwrap().unwrap(),
+                    &item(i)[..]
+                );
+            }
+            assert!(iterator.next(&mut data_buffer).await.unwrap().is_none());
+        }
+
+        storage.push(&item(4), true).await.unwrap();
+
+        assert_eq!(
+            bookmark_page_0.iter(&mut storage).unwrap_err(),
+            BookmarkError::Invalid
+        );
+        for (bookmark, expected_items) in [(&bookmark_page_1, 2..5), (&bookmark_page_2, 3..5)] {
+            let mut iterator = bookmark.iter(&mut storage).unwrap();
+            for i in expected_items {
+                assert_eq!(
+                    &*iterator.next(&mut data_buffer).await.unwrap().unwrap(),
+                    &item(i)[..]
+                );
+            }
+            assert!(iterator.next(&mut data_buffer).await.unwrap().is_none());
+        }
+
+        storage.push(&item(5), true).await.unwrap();
+
+        assert_eq!(
+            bookmark_page_0.iter(&mut storage).unwrap_err(),
+            BookmarkError::Invalid
+        );
+        assert_eq!(
+            bookmark_page_1.iter(&mut storage).unwrap_err(),
+            BookmarkError::Invalid
+        );
+        let mut iterator = bookmark_page_2.iter(&mut storage).unwrap();
+        for i in 3..6 {
+            assert_eq!(
+                &*iterator.next(&mut data_buffer).await.unwrap().unwrap(),
+                &item(i)[..]
+            );
+        }
+        assert!(iterator.next(&mut data_buffer).await.unwrap().is_none());
+    }
+
+    #[test]
+    async fn tail_is_empty_and_finds_pushed_items() {
+        let mut storage = QueueStorage::new(
+            MockFlashBig::new(WriteCountCheck::Twice, None, true),
+            const { QueueConfig::new(0x000..0x1000) },
+            Cache::new_uncached(),
+        );
+        let mut data_buffer = AlignedBuf([0; 1024]);
+
+        let empty_queue_tail = storage.tail().await.unwrap();
+        assert!(
+            empty_queue_tail
+                .iter(&mut storage)
+                .unwrap()
+                .next(&mut data_buffer)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // The items are pushed one by one, so the tail is taken at every position in a page including a full page
+        for i in 0..100u8 {
+            let tail = storage.tail().await.unwrap();
+            assert!(
+                tail.iter(&mut storage)
+                    .unwrap()
+                    .next(&mut data_buffer)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "At {i}"
+            );
+
+            storage.push(&AlignedBuf([i; 20]), false).await.unwrap();
+
+            let mut iterator = tail.iter(&mut storage).unwrap();
+            assert_eq!(
+                &*iterator.next(&mut data_buffer).await.unwrap().unwrap(),
+                &[i; 20],
+                "At {i}"
+            );
+            assert!(
+                iterator.next(&mut data_buffer).await.unwrap().is_none(),
+                "At {i}"
+            );
+        }
+
+        let mut iterator = empty_queue_tail.iter(&mut storage).unwrap();
+        for i in 0..100u8 {
+            assert_eq!(
+                &*iterator.next(&mut data_buffer).await.unwrap().unwrap(),
+                &[i; 20],
+                "At {i}"
+            );
+        }
+        assert!(iterator.next(&mut data_buffer).await.unwrap().is_none());
+    }
+
+    #[test]
+    async fn tail_invalid_when_overwritten() {
+        let mut storage = QueueStorage::new(
+            MockFlashBig::new(WriteCountCheck::Twice, None, true),
+            const { QueueConfig::new(0x000..0x1000) },
+            Cache::new_uncached(),
+        );
+        let mut data_buffer = AlignedBuf([0; 1024]);
+
+        // Every page fits exactly one of these items
+        let item = |i: u8| AlignedBuf([i; 1000]);
+
+        storage.push(&item(0), false).await.unwrap();
+        storage.push(&item(1), false).await.unwrap();
+
+        // The tail is on page 1
+        let tail = storage.tail().await.unwrap();
+
+        // These go to page 2, 3 and 0
+        for i in 2..5 {
+            storage.push(&item(i), true).await.unwrap();
+        }
+        let mut iterator = tail.iter(&mut storage).unwrap();
+        for i in 2..5 {
+            assert_eq!(
+                &*iterator.next(&mut data_buffer).await.unwrap().unwrap(),
+                &item(i)[..],
+                "At {i}"
+            );
+        }
+        assert!(iterator.next(&mut data_buffer).await.unwrap().is_none());
+
+        // This overwrites page 1
+        storage.push(&item(5), true).await.unwrap();
+        assert_eq!(tail.iter(&mut storage).unwrap_err(), BookmarkError::Invalid);
+    }
+
+    #[test]
+    async fn previous_page_start_walks_back_to_oldest_page() {
+        let mut storage = QueueStorage::new(
+            MockFlashBig::new(WriteCountCheck::Twice, None, true),
+            const { QueueConfig::new(0x000..0x1000) },
+            Cache::new_uncached(),
+        );
+        let mut data_buffer = AlignedBuf([0; 1024]);
+
+        // The tail of an empty queue is at the start of the oldest page
+        let empty_queue_tail = storage.tail().await.unwrap();
+        assert!(
+            empty_queue_tail
+                .previous_page_start(&storage)
+                .unwrap()
+                .is_none()
+        );
+
+        // These items span three pages and the last page is not full
+        for i in 0..100u8 {
+            storage.push(&AlignedBuf([i; 20]), false).await.unwrap();
+        }
+
+        let mut bookmark = storage.tail().await.unwrap();
+        let mut previous_first_item = 100;
+        let mut page_starts = 0;
+
+        while let Some(page_start) = bookmark.previous_page_start(&storage).unwrap() {
+            bookmark = page_start;
+            page_starts += 1;
+
+            // From every earlier page start we get more items and they still run up to the newest one
+            let mut iterator = bookmark.iter(&mut storage).unwrap();
+            let first_item = iterator.next(&mut data_buffer).await.unwrap().unwrap()[0];
+            assert!(
+                first_item < previous_first_item,
+                "At page start {page_starts}"
+            );
+            for i in first_item + 1..100 {
+                assert_eq!(
+                    &*iterator.next(&mut data_buffer).await.unwrap().unwrap(),
+                    &[i; 20],
+                    "At page start {page_starts}, item {i}"
+                );
+            }
+            assert!(iterator.next(&mut data_buffer).await.unwrap().is_none());
+
+            previous_first_item = first_item;
+        }
+
+        // The first step went to the start of the page the tail is on, so every page has been visited
+        assert_eq!(previous_first_item, 0);
+        assert_eq!(page_starts, 3);
+    }
+
+    #[test]
+    async fn previous_page_start_on_single_used_page() {
+        let mut storage = QueueStorage::new(
+            MockFlashBig::new(WriteCountCheck::Twice, None, true),
+            const { QueueConfig::new(0x000..0x1000) },
+            Cache::new_uncached(),
+        );
+        let mut data_buffer = AlignedBuf([0; 1024]);
+
+        for i in 0..3u8 {
+            storage.push(&AlignedBuf([i; 20]), false).await.unwrap();
+        }
+
+        let tail = storage.tail().await.unwrap();
+        let page_start = tail.previous_page_start(&storage).unwrap().unwrap();
+        assert!(page_start.previous_page_start(&storage).unwrap().is_none());
+
+        let mut iterator = page_start.iter(&mut storage).unwrap();
+        for i in 0..3u8 {
+            assert_eq!(
+                &*iterator.next(&mut data_buffer).await.unwrap().unwrap(),
+                &[i; 20],
+                "At {i}"
+            );
+        }
+        assert!(iterator.next(&mut data_buffer).await.unwrap().is_none());
+    }
+
+    #[test]
+    async fn bookmarks_invalid_after_failed_page_erase() {
+        let mut storage = QueueStorage::new(
+            MockFlashBig::new(WriteCountCheck::Twice, None, true),
+            const { QueueConfig::new(0x000..0x1000) },
+            Cache::new_uncached(),
+        );
+        let mut data_buffer = AlignedBuf([0; 1024]);
+
+        // Every page fits exactly one of these items
+        let item = |i: u8| AlignedBuf([i; 1000]);
+
+        for i in 0..4 {
+            storage.push(&item(i), false).await.unwrap();
+        }
+
+        let tail = storage.tail().await.unwrap();
+        let page_3 = tail.previous_page_start(&storage).unwrap().unwrap();
+        let page_2 = page_3.previous_page_start(&storage).unwrap().unwrap();
+        let page_1 = page_2.previous_page_start(&storage).unwrap().unwrap();
+
+        // Page 0 has no data left, so the next push erases it. We make that erase fail
+        storage.pop(&mut data_buffer).await.unwrap().unwrap();
+        storage.flash().bytes_until_shutoff = Some(0);
+        assert!(matches!(
+            storage.push(&item(4), false).await,
+            Err(Error::Storage { .. })
+        ));
+
+        // It's unknown if the page has been erased, so no bookmark can be trusted anymore
+        for bookmark in [&tail, &page_3, &page_2, &page_1] {
+            assert_eq!(
+                bookmark.iter(&mut storage).unwrap_err(),
+                BookmarkError::Invalid
+            );
+        }
+
+        storage.push(&item(4), false).await.unwrap();
+
+        for bookmark in [&tail, &page_3, &page_2, &page_1] {
+            assert_eq!(
+                bookmark.iter(&mut storage).unwrap_err(),
+                BookmarkError::Invalid
+            );
+        }
+
+        // New bookmarks see the queue as it is now: page 1 is the oldest page and page 0 the youngest
+        let tail = storage.tail().await.unwrap();
+        let page_0 = tail.previous_page_start(&storage).unwrap().unwrap();
+        let page_3 = page_0.previous_page_start(&storage).unwrap().unwrap();
+        let page_2 = page_3.previous_page_start(&storage).unwrap().unwrap();
+        let page_1 = page_2.previous_page_start(&storage).unwrap().unwrap();
+        assert!(page_1.previous_page_start(&storage).unwrap().is_none());
+
+        let mut iterator = page_1.iter(&mut storage).unwrap();
+        for i in 1..5 {
+            assert_eq!(
+                &*iterator.next(&mut data_buffer).await.unwrap().unwrap(),
+                &item(i)[..],
+                "At {i}"
+            );
+        }
+        assert!(iterator.next(&mut data_buffer).await.unwrap().is_none());
+    }
+
+    #[test]
+    async fn previous_page_start_stops_at_overwritten_page() {
+        let mut storage = QueueStorage::new(
+            MockFlashBig::new(WriteCountCheck::Twice, None, true),
+            const { QueueConfig::new(0x000..0x1000) },
+            Cache::new_uncached(),
+        );
+        let mut data_buffer = AlignedBuf([0; 1024]);
+
+        // Every page fits exactly one of these items
+        let item = |i: u8| AlignedBuf([i; 1000]);
+
+        for i in 0..4 {
+            storage.push(&item(i), false).await.unwrap();
+        }
+
+        // The tail is behind the item on page 3
+        let tail = storage.tail().await.unwrap();
+        let page_3 = tail.previous_page_start(&storage).unwrap().unwrap();
+        let page_2 = page_3.previous_page_start(&storage).unwrap().unwrap();
+        let page_1 = page_2.previous_page_start(&storage).unwrap().unwrap();
+        let page_0 = page_1.previous_page_start(&storage).unwrap().unwrap();
+        assert!(page_0.previous_page_start(&storage).unwrap().is_none());
+
+        for (first_item, page_start) in [&page_0, &page_1, &page_2, &page_3].iter().enumerate() {
+            let mut iterator = page_start.iter(&mut storage).unwrap();
+            for i in first_item as u8..4 {
+                assert_eq!(
+                    &*iterator.next(&mut data_buffer).await.unwrap().unwrap(),
+                    &item(i)[..],
+                    "At page {first_item}, item {i}"
+                );
+            }
+            assert!(iterator.next(&mut data_buffer).await.unwrap().is_none());
+        }
+
+        // This overwrites page 0, so page 1 is now the oldest page
+        storage.push(&item(4), true).await.unwrap();
+
+        assert_eq!(
+            page_0.previous_page_start(&storage).err(),
+            Some(BookmarkError::Invalid)
+        );
+        assert!(page_1.previous_page_start(&storage).unwrap().is_none());
+        assert!(page_2.previous_page_start(&storage).unwrap().is_some());
     }
 }

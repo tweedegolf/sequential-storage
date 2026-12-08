@@ -50,6 +50,7 @@ If you find yourself in trouble with this, feel free to open an issue.
 - Fifo queue datastore (Queue)
   - Store byte slices in memory
   - Great for caching data
+  - Iteration can be continued later from a bookmark, or started at the newest data
 - Simple APIs:
   - Initialize the storage struct and use its functions
   - No need to worry about anything else
@@ -157,4 +158,12 @@ You should only lose data when you give permission.
 Peeking and popping look at the oldest data it can find.
 When popping, the item is also erased.
 
-When using `peek_many`, you can look at all data from oldest to newest.
+When using `iter`, you can look at all data from oldest to newest and pop any of the items you come across.
+
+An iterator can make a bookmark of the position it is at. A bookmark doesn't borrow the queue, so the queue can be used
+in between. Iterating from a bookmark continues at its position and also finds the items that were pushed after it was made.
+A bookmark can also be made at the tail of the queue and can be moved back a page at a time.
+This way only the newest data can be read without going over everything that's older.
+
+A bookmark only lives in RAM and nothing about it is stored in flash.
+It stops being valid when the page it is on gets erased. The queue counts the pages it erases, so this is detected when the bookmark is used.
