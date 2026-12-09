@@ -1391,4 +1391,49 @@ mod tests {
             assert_eq!(storage.peek(&mut buf).await.unwrap(), None);
         }
     }
+
+    #[test]
+    async fn erase_all_with_cache() {
+        use crate::cache::{
+            Uncached, page_pointers::ArrayPagePointers, page_states::ArrayPageStates,
+        };
+
+        let mut storage = QueueStorage::new(
+            MockFlashBig::new(WriteCountCheck::Twice, None, true),
+            const { QueueConfig::new(0x000..0x1000) },
+            Cache::new(
+                ArrayPageStates::<4>::new(),
+                ArrayPagePointers::<4>::new(),
+                Uncached,
+            ),
+        );
+        let mut data_buffer = AlignedBuf([0; 1024]);
+
+        for i in 0..60u8 {
+            storage.push(&AlignedBuf([i; 20]), false).await.unwrap();
+        }
+
+        storage.erase_all().await.unwrap();
+
+        for i in 100..160u8 {
+            storage.push(&AlignedBuf([i; 20]), false).await.unwrap();
+        }
+
+        // A new instance only has the flash to go on, like after a reboot
+        let (flash, _) = storage.destroy();
+        let mut storage = QueueStorage::new(
+            flash,
+            const { QueueConfig::new(0x000..0x1000) },
+            Cache::new_uncached(),
+        );
+
+        for i in 100..160u8 {
+            assert_eq!(
+                storage.pop(&mut data_buffer).await.unwrap().unwrap(),
+                &[i; 20],
+                "At {i}"
+            );
+        }
+        assert_eq!(storage.pop(&mut data_buffer).await.unwrap(), None);
+    }
 }

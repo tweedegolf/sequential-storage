@@ -55,6 +55,7 @@ impl<S: NorFlash, C: CacheImpl<KEY>, KEY> GenericStorage<S, C, KEY> {
     ///
     /// This is just a thin helper function as it just calls the flash's erase function.
     pub async fn erase_all(&mut self) -> Result<(), Error<S::Error>> {
+        self.cache.invalidate_cache_state();
         self.flash
             .erase(self.flash_range.start, self.flash_range.end)
             .await
