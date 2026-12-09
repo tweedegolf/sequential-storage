@@ -8,6 +8,7 @@
 - Cache types can now be passed by mutable reference (`&mut Cache`), so a cache can be borrowed instead of moved into the storage
 - `Cache::new` can now be called in const contexts
 - The map `fetch_all_items` now correctly calls the repair function in case of corruption
+- `erase_all` now invalidates the cache. Before, data stored after an `erase_all` with a cache in use could get lost
 
 ## 8.0.2 - 01-10-26
 
