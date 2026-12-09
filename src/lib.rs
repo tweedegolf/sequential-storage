@@ -23,7 +23,7 @@ mod heapless_09_impl;
 mod heapless_impl;
 mod item;
 pub mod map;
-pub mod queue;
+// pub mod queue;
 
 #[cfg(any(test, doctest, feature = "_test"))]
 /// An in-memory flash type that can be used for mocking.

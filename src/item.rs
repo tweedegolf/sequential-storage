@@ -552,13 +552,16 @@ impl<S: NorFlash, C: CacheImpl<KEY>, KEY> GenericStorage<S, C, KEY> {
         &mut self,
         page_index: usize,
     ) -> Result<bool, Error<S::Error>> {
-        let page_data_start_address =
-            calculate_page_address::<S>(self.flash_range.clone(), page_index)
-                + S::WORD_SIZE as u32 * 2;
-        let page_data_end_address =
-            calculate_page_end_address::<S>(self.flash_range.clone(), page_index);
+        let page_data_start_address = self.page_data_start_address(page_index);
+        let page_data_end_address = self.page_data_end_address(page_index);
 
-        Ok(ItemHeader::read_new(&mut self.flash, page_data_start_address, page_data_end_address).await?.is_some())
+        Ok(ItemHeader::read_new(
+            &mut self.flash,
+            page_data_start_address,
+            page_data_end_address,
+        )
+        .await?
+        .is_some())
     }
 }
 

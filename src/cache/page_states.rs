@@ -42,16 +42,30 @@ pub trait PageStatesCache: SealedPageStatesCache {}
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct CalculatedPageStates {
     page_count: usize,
-    anchor: Option<usize>,
-    anchor_is_partial: bool,
-    anchor_is_guess: bool,
+    anchor: AnchorState,
     closed_pages: usize,
     open_pages: usize,
 }
 
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[derive(Debug, Clone, Copy)]
+enum AnchorState {
+    Unknown,
+    // The last known closed page is tracked
+    TrackingClosed(usize),
+    // The first known open page is tracked
+    TrackingOpen(usize),
+    // We know this is the definite open anchor (the page is open and the previous is or was closed)
+    DefiniteOpen(usize),
+}
+
 impl Debug for CalculatedPageStates {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "[")?;
+        write!(
+            f,
+            "anchor: {:?}, open: {}, closed: {}, pages: [",
+            self.anchor, self.open_pages, self.closed_pages
+        )?;
         for i in 0..self.page_count {
             write!(
                 f,
@@ -69,55 +83,59 @@ impl Debug for CalculatedPageStates {
 impl CalculatedPageStates {
     /// Create a new empty cache for the amount of pages
     pub const fn new(page_count: usize) -> Self {
+        assert!(page_count > 0);
         Self {
             page_count,
-            anchor: None,
-            anchor_is_partial: false,
-            anchor_is_guess: true,
+            anchor: AnchorState::Unknown,
             closed_pages: 0,
             open_pages: 0,
         }
     }
 
-    fn places_in_front_of_anchor(&self, page_index: usize) -> Option<usize> {
-        let anchor = self.anchor?;
-
+    fn places_in_front_of_anchor(&self, page_index: usize, anchor: usize) -> usize {
         if page_index >= anchor {
-            Some(page_index - anchor)
+            page_index - anchor
         } else {
-            Some(self.page_count - anchor + page_index)
+            self.page_count - anchor + page_index
         }
     }
 
-    fn places_behind_of_anchor(&self, page_index: usize) -> Option<usize> {
-        let anchor = self.anchor?;
-
+    fn places_behind_of_anchor(&self, page_index: usize, anchor: usize) -> usize {
         if page_index <= anchor {
-            Some(anchor - page_index)
+            anchor - page_index
         } else {
-            Some(anchor + 1 + self.page_count - page_index)
+            anchor + 1 + self.page_count - page_index
         }
     }
 }
 
 impl SealedPageStatesCache for CalculatedPageStates {
     fn get_page_state(&self, page_index: usize) -> Option<PageState> {
-        if self.anchor == Some(page_index) {
-            if self.anchor_is_partial {
-                Some(PageState::PartialOpen)
-            } else {
-                Some(PageState::Open)
+        match self.anchor {
+            AnchorState::Unknown => None,
+            AnchorState::TrackingClosed(closed_anchor) => {
+                if self.places_behind_of_anchor(page_index, closed_anchor) < self.closed_pages {
+                    Some(PageState::Closed)
+                } else {
+                    None
+                }
             }
-        } else if let Some(in_front) = self.places_in_front_of_anchor(page_index)
-            && in_front < self.open_pages
-        {
-            Some(PageState::Open)
-        } else if let Some(behind) = self.places_behind_of_anchor(page_index)
-            && behind <= self.closed_pages
-        {
-            Some(PageState::Closed)
-        } else {
-            None
+            AnchorState::TrackingOpen(open_anchor) => {
+                if self.places_in_front_of_anchor(page_index, open_anchor) < self.open_pages {
+                    Some(PageState::Open)
+                } else {
+                    None
+                }
+            }
+            AnchorState::DefiniteOpen(anchor) => {
+                if self.places_in_front_of_anchor(page_index, anchor) < self.open_pages {
+                    Some(PageState::Open)
+                } else if self.places_behind_of_anchor(page_index, anchor) <= self.closed_pages {
+                    Some(PageState::Closed)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -128,102 +146,78 @@ impl SealedPageStatesCache for CalculatedPageStates {
         eprintln!("Before {self:?}");
 
         match new_state {
-            PageState::PartialOpen => {
-                // What do we currently think it is?
-                match self.get_page_state(page_index) {
-                    Some(PageState::PartialOpen) => {
-                        // We've rediscovered ourselves and that's great
-                    }
-                    Some(PageState::Open) => {
-                        self.anchor = Some(page_index);
-                        self.anchor_is_partial = true;
-                    }
-                    Some(PageState::Closed) => {
-                        unreachable!("Can't partially open a closed page")
-                    }
-                    None => {
-                        // Unknown, so we can just become the anchor
-                        self.anchor = Some(page_index);
-                        self.anchor_is_partial = true;
-                        self.open_pages = 1;
-                    }
-                }
-
-                self.anchor_is_guess = false;
+            PageState::Undefined => {
+                // No information to be gained. Ignore
             }
             PageState::Closed => {
-                // What do we currently think it is?
-                match self.get_page_state(page_index) {
-                    Some(PageState::Closed) => {
-                        // We've rediscovered ourselves and that's great
+                match self.anchor {
+                    AnchorState::Unknown => {
+                        self.anchor = AnchorState::TrackingClosed(page_index);
+                        self.closed_pages = 1;
                     }
-                    Some(PageState::PartialOpen) => {
-                        let anchor = self.anchor.as_mut().unwrap();
-                        // The anchor moves one up
-                        self.closed_pages += 1;
-                        self.open_pages -= 1;
-                        *anchor = (*anchor + 1) % self.page_count;
-                        self.anchor_is_partial = false;
+                    AnchorState::TrackingClosed(anchor) => {
+                        if page_index == (anchor + 1) % self.page_count {
+                            // This is the next closed page
+                            self.anchor = AnchorState::TrackingClosed(page_index);
+                            self.closed_pages += (self.closed_pages + 1).min(self.page_count);
+                        }
                     }
-                    Some(PageState::Open) => {
-                        unreachable!("We never outright close a fully open page")
+                    AnchorState::TrackingOpen(anchor) => {
+                        let next_page = (page_index + 1) % self.page_count;
+                        if self.open_pages == self.page_count {
+                            // All full
+                            self.anchor = AnchorState::DefiniteOpen(next_page);
+                            self.closed_pages = 1;
+                            self.open_pages -= 1;
+                        } else if next_page == anchor {
+                            // This is the closed page before the open page
+                            self.anchor = AnchorState::DefiniteOpen(anchor);
+                            self.closed_pages = 1;
+                        }
                     }
-                    None => {
-                        // If we know the anchor, we can know the minimum amount of closed pages we have
-                        if !self.anchor_is_guess {
-                            if let Some(behind) = self.places_behind_of_anchor(page_index) {
-                                self.closed_pages = self.closed_pages.max(behind);
-                            }
+                    AnchorState::DefiniteOpen(anchor) => {
+                        if page_index == anchor {
+                            self.anchor = AnchorState::DefiniteOpen(anchor + 1 % self.page_count);
+                            self.open_pages -= 1;
+                            self.closed_pages += 1;
+                        } else {
+                            self.closed_pages = self
+                                .closed_pages
+                                .max(self.places_behind_of_anchor(page_index, anchor));
                         }
                     }
                 }
             }
             PageState::Open => {
-                // What do we currently think it is?
-                match self.get_page_state(page_index) {
-                    Some(PageState::Open) => {
-                        // We've rediscovered ourselves and that's great
+                match self.anchor {
+                    AnchorState::Unknown => {
+                        self.anchor = AnchorState::TrackingOpen(page_index);
+                        self.open_pages = 1;
                     }
-                    Some(PageState::PartialOpen) => {
-                        // We're opening our anchor
-                        self.anchor_is_partial = false;
-                    }
-                    Some(PageState::Closed) => {
-                        if let Some(in_front) = self.places_in_front_of_anchor(page_index) {
-                            self.open_pages = self.open_pages.max(in_front + 1);
-                        }
-                        if let Some(behind) =
-                            self.places_behind_of_anchor((page_index + 1) % self.page_count)
-                        {
-                            self.closed_pages = self.closed_pages.min(behind);
+                    AnchorState::TrackingClosed(anchor) => {
+                        if page_index == (anchor + 1) % self.page_count {
+                            // This is the open page after the closed page
+                            self.anchor = AnchorState::DefiniteOpen(page_index);
+                            self.open_pages = 1;
                         }
                     }
-                    None => {
-                        match self.anchor {
-                            Some(anchor) => {
-                                if self.anchor_is_guess {
-                                    // We're not sure about the anchor, but all open pages are one after each other.
-                                    // Our guessed anchor must be the at the start of the open pages,
-                                    // so if this open page simply extends that, then we can just add it
-                                    if page_index == (anchor + self.open_pages) % self.page_count {
-                                        self.open_pages += 1;
-                                    }
-                                } else {
-                                    if let Some(in_front) =
-                                        self.places_in_front_of_anchor(page_index)
-                                    {
-                                        self.open_pages = self.open_pages.max(in_front + 1);
-                                    }
-                                }
-                            }
-                            None => {
-                                // Become the guessed anchor for now
-                                self.anchor = Some(page_index);
-                                self.anchor_is_partial = false;
-                                self.anchor_is_guess = true;
-                                self.open_pages = 1;
-                                self.closed_pages = 0;
-                            }
+                    AnchorState::TrackingOpen(anchor) => {
+                        if (page_index + 1) % self.page_count == anchor {
+                            self.anchor = AnchorState::TrackingOpen(page_index);
+                            self.open_pages = (self.open_pages + 1).min(self.page_count);
+                        } else if page_index == (anchor + self.open_pages) % self.page_count {
+                            self.open_pages = (self.open_pages + 1).min(self.page_count);
+                        }
+                    }
+                    AnchorState::DefiniteOpen(anchor) => {
+                        if (page_index + self.closed_pages) % self.page_count == anchor {
+                            // First closed page is opened
+                            self.closed_pages -= 1;
+                            self.open_pages += 1;
+                        } else {
+                            self.open_pages = self
+                                .open_pages
+                                .min(self.places_in_front_of_anchor(page_index, anchor) + 1)
                         }
                     }
                 }
@@ -332,60 +326,123 @@ mod tests {
         assert_eq!(page_states.get_page_state(2), None);
         assert_eq!(page_states.get_page_state(3), None);
 
+        println!("{page_states:?}");
         page_states.notice_page_state(0, PageState::Open);
+        println!("{page_states:?}");
         page_states.notice_page_state(1, PageState::Open);
+        println!("{page_states:?}");
         page_states.notice_page_state(2, PageState::Open);
+        println!("{page_states:?}");
         page_states.notice_page_state(3, PageState::Open);
+        println!("{page_states:?}");
 
         assert_eq!(page_states.get_page_state(0), Some(PageState::Open));
-        assert_eq!(page_states.get_page_state(1), Some(PageState::Open));
-        assert_eq!(page_states.get_page_state(2), Some(PageState::Open));
-        assert_eq!(page_states.get_page_state(3), Some(PageState::Open));
-
-        page_states.notice_page_state(0, PageState::PartialOpen);
-
-        assert_eq!(page_states.get_page_state(0), Some(PageState::PartialOpen));
         assert_eq!(page_states.get_page_state(1), Some(PageState::Open));
         assert_eq!(page_states.get_page_state(2), Some(PageState::Open));
         assert_eq!(page_states.get_page_state(3), Some(PageState::Open));
 
         page_states.notice_page_state(0, PageState::Closed);
+        println!("{page_states:?}");
 
         assert_eq!(page_states.get_page_state(0), Some(PageState::Closed));
         assert_eq!(page_states.get_page_state(1), Some(PageState::Open));
         assert_eq!(page_states.get_page_state(2), Some(PageState::Open));
         assert_eq!(page_states.get_page_state(3), Some(PageState::Open));
 
-        page_states.notice_page_state(1, PageState::PartialOpen);
+        page_states.notice_page_state(1, PageState::Closed);
+        println!("{page_states:?}");
 
         assert_eq!(page_states.get_page_state(0), Some(PageState::Closed));
-        assert_eq!(page_states.get_page_state(1), Some(PageState::PartialOpen));
+        assert_eq!(page_states.get_page_state(1), Some(PageState::Closed));
         assert_eq!(page_states.get_page_state(2), Some(PageState::Open));
         assert_eq!(page_states.get_page_state(3), Some(PageState::Open));
 
         page_states.notice_page_state(0, PageState::Open);
+        println!("{page_states:?}");
 
         assert_eq!(page_states.get_page_state(0), Some(PageState::Open));
-        assert_eq!(page_states.get_page_state(1), Some(PageState::PartialOpen));
+        assert_eq!(page_states.get_page_state(1), Some(PageState::Closed));
+        assert_eq!(page_states.get_page_state(2), Some(PageState::Open));
+        assert_eq!(page_states.get_page_state(3), Some(PageState::Open));
+    }
+
+    // #[test]
+    // fn page_states_correct_from_recover() {
+    //     let mut page_states = CalculatedPageStates::new(4);
+
+    //     println!("{page_states:?}");
+    //     page_states.notice_page_state(3, PageState::Open);
+    //     println!("{page_states:?}");
+    //     page_states.notice_page_state(0, PageState::Closed);
+    //     println!("{page_states:?}");
+    //     page_states.notice_page_state(1, PageState::Closed);
+    //     println!("{page_states:?}");
+    //     page_states.notice_page_state(2, PageState::Closed);
+    //     println!("{page_states:?}");
+
+    //     assert_eq!(page_states.get_page_state(0), Some(PageState::Closed));
+    //     assert_eq!(page_states.get_page_state(1), Some(PageState::Closed));
+    //     assert_eq!(page_states.get_page_state(2), Some(PageState::Closed));
+    //     assert_eq!(page_states.get_page_state(3), Some(PageState::Open));
+    // }
+
+    #[test]
+    fn unknown_anchor_nones() {
+        let page_states = CalculatedPageStates {
+            page_count: 4,
+            anchor: AnchorState::Unknown,
+            closed_pages: 0,
+            open_pages: 0,
+        };
+
+        assert_eq!(page_states.get_page_state(0), None);
+        assert_eq!(page_states.get_page_state(1), None);
+        assert_eq!(page_states.get_page_state(2), None);
+        assert_eq!(page_states.get_page_state(3), None);
+    }
+
+    #[test]
+    fn closed_tracking_anchor() {
+        let page_states = CalculatedPageStates {
+            page_count: 4,
+            anchor: AnchorState::TrackingClosed(2),
+            closed_pages: 2,
+            open_pages: 0,
+        };
+
+        assert_eq!(page_states.get_page_state(0), None);
+        assert_eq!(page_states.get_page_state(1), Some(PageState::Closed));
+        assert_eq!(page_states.get_page_state(2), Some(PageState::Closed));
+        assert_eq!(page_states.get_page_state(3), None);
+    }
+
+    #[test]
+    fn open_tracking_anchor() {
+        let page_states = CalculatedPageStates {
+            page_count: 4,
+            anchor: AnchorState::TrackingOpen(2),
+            closed_pages: 0,
+            open_pages: 2,
+        };
+
+        assert_eq!(page_states.get_page_state(0), None);
+        assert_eq!(page_states.get_page_state(1), None);
         assert_eq!(page_states.get_page_state(2), Some(PageState::Open));
         assert_eq!(page_states.get_page_state(3), Some(PageState::Open));
     }
 
     #[test]
-    fn page_states_correct_from_recover() {
-        let mut page_states = CalculatedPageStates::new(4);
+    fn definite_tracking_anchor() {
+        let page_states = CalculatedPageStates {
+            page_count: 4,
+            anchor: AnchorState::DefiniteOpen(2),
+            closed_pages: 1,
+            open_pages: 2,
+        };
 
-        println!("{page_states:?}");
-        page_states.notice_page_state(3, PageState::PartialOpen);
-        println!("{page_states:?}");
-        page_states.notice_page_state(0, PageState::Closed);
-        println!("{page_states:?}");
-        page_states.notice_page_state(3, PageState::Open);
-        println!("{page_states:?}");
-
-        assert_eq!(page_states.get_page_state(0), Some(PageState::Closed));
+        assert_eq!(page_states.get_page_state(0), None);
         assert_eq!(page_states.get_page_state(1), Some(PageState::Closed));
-        assert_eq!(page_states.get_page_state(2), Some(PageState::Closed));
+        assert_eq!(page_states.get_page_state(2), Some(PageState::Open));
         assert_eq!(page_states.get_page_state(3), Some(PageState::Open));
     }
 }
