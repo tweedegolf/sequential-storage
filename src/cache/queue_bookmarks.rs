@@ -1,5 +1,7 @@
 use core::marker::PhantomData;
 
+use embedded_storage_async::nor_flash::NorFlash;
+
 use crate::{
     cache::{CacheImpl, SealedCacheImpl, SealedKeyCacheImpl},
     calculate_page_index,
@@ -105,11 +107,41 @@ impl<const N: usize, C: CacheImpl<KEY>, KEY> SealedCacheImpl for BookmarksCache<
         self.inner.get_page_state(page_index)
     }
 
-    fn notice_page_state(&mut self, page_index: usize, new_state: crate::PageState, dirty: bool) {
-        self.inner.notice_page_state(page_index, new_state, dirty);
+    fn notice_page_state<S: NorFlash>(
+        &mut self,
+        page_index: usize,
+        new_state: crate::PageState,
+        flash_range: core::ops::Range<u32>,
+        dirty: bool,
+    ) {
+        self.inner
+            .notice_page_state::<S>(page_index, new_state, flash_range.clone(), dirty);
 
         if dirty && new_state == crate::PageState::Open {
-            todo!("expire all bookmarks located on this page");
+            let page_start_address = flash_range.start + (page_index * S::ERASE_SIZE) as u32;
+            let next_page_start_address =
+                flash_range.start + ((page_index + 1) * S::ERASE_SIZE) as u32;
+            let page_count = flash_range.len() / S::ERASE_SIZE;
+            let previous_page_index = match page_index.checked_sub(1) {
+                Some(new_page_index) => new_page_index,
+                None => page_count - 1,
+            };
+
+            for slot in &mut self.bookmark_slots {
+                if let BookmarkSlot::Active(bm_address) = *slot {
+                    match bm_address {
+                        NextAddress::Address(addr)
+                            if addr >= page_start_address && addr < next_page_start_address =>
+                        {
+                            *slot = BookmarkSlot::Expired;
+                        }
+                        NextAddress::PageAfter(prev_page) if prev_page == previous_page_index => {
+                            *slot = BookmarkSlot::Expired
+                        }
+                        _ => continue,
+                    }
+                }
+            }
         }
     }
 
@@ -121,7 +153,7 @@ impl<const N: usize, C: CacheImpl<KEY>, KEY> SealedCacheImpl for BookmarksCache<
         self.inner.first_item_after_written(page_index)
     }
 
-    fn notice_item_written<S: embedded_storage_async::nor_flash::NorFlash>(
+    fn notice_item_written<S: NorFlash>(
         &mut self,
         flash_range: core::ops::Range<u32>,
         item_address: u32,
@@ -131,7 +163,7 @@ impl<const N: usize, C: CacheImpl<KEY>, KEY> SealedCacheImpl for BookmarksCache<
             .notice_item_written::<S>(flash_range, item_address, item_header);
     }
 
-    fn notice_item_erased<S: embedded_storage_async::nor_flash::NorFlash>(
+    fn notice_item_erased<S: NorFlash>(
         &mut self,
         flash_range: core::ops::Range<u32>,
         item_address: u32,

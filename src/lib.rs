@@ -188,8 +188,12 @@ impl<S: NorFlash, C: CacheImpl<KEY>, KEY> GenericStorage<S, C, KEY> {
         let discovered_state = self.get_page_state(page_index).await?;
 
         // Not dirty because nothing changed and nothing can be inconsistent
-        self.cache
-            .notice_page_state(page_index, discovered_state, false);
+        self.cache.notice_page_state::<S>(
+            page_index,
+            discovered_state,
+            self.flash_range.clone(),
+            false,
+        );
 
         Ok(discovered_state)
     }
@@ -252,8 +256,12 @@ impl<S: NorFlash, C: CacheImpl<KEY>, KEY> GenericStorage<S, C, KEY> {
 
     /// Erase the page to open it again
     async fn open_page(&mut self, page_index: usize) -> Result<(), Error<S::Error>> {
-        self.cache
-            .notice_page_state(page_index, PageState::Open, true);
+        self.cache.notice_page_state::<S>(
+            page_index,
+            PageState::Open,
+            self.flash_range.clone(),
+            true,
+        );
 
         let page_address = calculate_page_address::<S>(self.flash_range.clone(), page_index);
         let page_end_address =
@@ -279,8 +287,12 @@ impl<S: NorFlash, C: CacheImpl<KEY>, KEY> GenericStorage<S, C, KEY> {
             return Ok(());
         }
 
-        self.cache
-            .notice_page_state(page_index, PageState::Closed, true);
+        self.cache.notice_page_state::<S>(
+            page_index,
+            PageState::Closed,
+            self.flash_range.clone(),
+            true,
+        );
 
         let buffer = AlignedBuf([MARKER; MAX_WORD_SIZE]);
         let page_end_address =
@@ -315,7 +327,8 @@ impl<S: NorFlash, C: CacheImpl<KEY>, KEY> GenericStorage<S, C, KEY> {
             PageState::PartialOpen | PageState::Open => PageState::PartialOpen,
         };
 
-        self.cache.notice_page_state(page_index, new_state, true);
+        self.cache
+            .notice_page_state::<S>(page_index, new_state, self.flash_range.clone(), true);
 
         let buffer = AlignedBuf([MARKER; MAX_WORD_SIZE]);
         let page_start_address = calculate_page_address::<S>(self.flash_range.clone(), page_index);
