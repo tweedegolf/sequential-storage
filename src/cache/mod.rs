@@ -17,6 +17,7 @@ use page_states::PageStatesCache;
 pub mod key_pointers;
 pub mod page_pointers;
 pub mod page_states;
+pub mod queue_bookmarks;
 
 mod tests;
 

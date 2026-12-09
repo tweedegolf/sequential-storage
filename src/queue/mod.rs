@@ -2,7 +2,10 @@
 
 pub mod buffered;
 
-use crate::item::{Item, ItemHeader, ItemHeaderIter};
+use crate::{
+    cache::queue_bookmarks::{Bookmark, BookmarksCacheImpl},
+    item::{Item, ItemHeader, ItemHeaderIter},
+};
 
 use self::{cache::CacheImpl, item::ItemUnborrowed};
 
@@ -270,6 +273,18 @@ impl<S: NorFlash, C: CacheImpl<()>> QueueStorage<S, C> {
     pub async fn iter(&mut self) -> Result<QueueIterator<'_, S, C>, Error<S::Error>> {
         // Note: Corruption repair is done in these functions already
         QueueIterator::new(self).await
+    }
+
+    /// The same as [Self::iter], except iteration starts from the bookmark instead of from the start
+    pub async fn iter_from(
+        &mut self,
+        bookmark: &Bookmark,
+    ) -> Result<QueueIterator<'_, S, C>, Error<S::Error>>
+    where
+        C: BookmarksCacheImpl,
+    {
+        // Note: Corruption repair is done in these functions already
+        QueueIterator::new_from(self, bookmark).await
     }
 
     /// Peek at the oldest data.
@@ -570,6 +585,14 @@ impl<S: NorFlash, C: CacheImpl<()>> QueueStorage<S, C> {
         GenericStorage::<S, C, ()>::item_overhead_size()
     }
 
+    /// Destroy a bookmark, freeing its spot in the cache
+    pub fn destroy_bookmark(&mut self, bookmark: Bookmark)
+    where
+        C: BookmarksCacheImpl,
+    {
+        self.inner.cache.destroy_bookmark(bookmark);
+    }
+
     /// Destroy the instance to get back the flash and the cache.
     ///
     /// The cache can be passed to a new storage instance, but only for the same flash region and if nothing has changed in flash.
@@ -625,8 +648,8 @@ impl<S: NorFlash, C: CacheImpl<()>> Debug for QueueIterator<'_, S, C> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum NextAddress {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NextAddress {
     Address(u32),
     PageAfter(usize),
 }
@@ -649,6 +672,33 @@ impl<'s, S: NorFlash, C: CacheImpl<()>> QueueIterator<'s, S, C> {
             storage,
             next_address: start_address,
             previous_item_states: PreviousItemStates::AllPopped,
+            oldest_page,
+        })
+    }
+
+    async fn new_from(
+        storage: &'s mut QueueStorage<S, C>,
+        bookmark: &Bookmark,
+    ) -> Result<Self, Error<S::Error>>
+    where
+        C: BookmarksCacheImpl,
+    {
+        let start_address = storage
+            .inner
+            .cache
+            .get_bookmark_item(bookmark)
+            .ok_or(Error::BookmarkExpired)?;
+
+        let oldest_page = run_with_auto_repair!(
+            function = storage.find_oldest_page(),
+            repair = storage.try_repair()
+        )?;
+
+        Ok(Self {
+            storage,
+            next_address: start_address,
+            // We don't know any state before us, so we need to be conservative and say there is data so we don't accidentally erase it
+            previous_item_states: PreviousItemStates::Unpopped,
             oldest_page,
         })
     }
@@ -685,6 +735,21 @@ impl<'s, S: NorFlash, C: CacheImpl<()>> QueueIterator<'s, S, C> {
             Ok(None) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// Bookmark the current position of the iterator.
+    ///
+    /// When used with [QueueStorage::iter_from], you can resume iterating at the current position.
+    /// This can be done until the position has been invalidated because it's been erased or
+    /// a new push has overwritten it.
+    ///
+    /// None is returned if the bookmark cache is full.
+    /// To free a bookmark, destroy it using [QueueStorage::destroy_bookmark].
+    pub fn bookmark(&mut self) -> Option<Bookmark>
+    where
+        C: BookmarksCacheImpl,
+    {
+        self.storage.inner.cache.create_bookmark(self.next_address)
     }
 
     async fn next_inner(
@@ -856,9 +921,11 @@ impl<'d, S: NorFlash, CI: CacheImpl<()>> QueueIteratorEntry<'_, 'd, '_, S, CI> {
 
 #[cfg(test)]
 mod tests {
+    use core::assert_matches;
+
     use crate::{
         AlignedBuf,
-        cache::Cache,
+        cache::{Cache, queue_bookmarks::BookmarksCache},
         mock_flash::{self, FlashAverageStatsResult, FlashStatsResult, WriteCountCheck},
     };
 
@@ -1390,5 +1457,156 @@ mod tests {
             );
             assert_eq!(storage.peek(&mut buf).await.unwrap(), None);
         }
+    }
+
+    #[test]
+    async fn bookmarks_continued() {
+        let mut storage = QueueStorage::new(
+            mock_flash::MockFlashBase::<1, 4, 1024>::new(WriteCountCheck::Twice, None, true),
+            QueueConfig::new(0x0000..0x1000),
+            BookmarksCache::<4, _, _>::new(Cache::new_uncached()),
+        );
+
+        let mut buf = [0; 4];
+
+        storage.push(&[0, 0, 0, 0], false).await.unwrap();
+        storage.push(&[1, 1, 1, 1], false).await.unwrap();
+        storage.push(&[2, 2, 2, 2], false).await.unwrap();
+
+        let mut iter = storage.iter().await.unwrap();
+        let bm0 = iter.bookmark().unwrap();
+        iter.next(&mut buf).await.unwrap();
+        let bm1 = iter.bookmark().unwrap();
+        iter.next(&mut buf).await.unwrap();
+        let bm2 = iter.bookmark().unwrap();
+        iter.next(&mut buf).await.unwrap();
+        let bm3 = iter.bookmark().unwrap();
+
+        assert_eq!(
+            storage
+                .iter_from(&bm0)
+                .await
+                .unwrap()
+                .next(&mut buf)
+                .await
+                .unwrap()
+                .map(|entry| entry.into_buf()),
+            Some(&mut [0, 0, 0, 0][..])
+        );
+        assert_eq!(
+            storage
+                .iter_from(&bm1)
+                .await
+                .unwrap()
+                .next(&mut buf)
+                .await
+                .unwrap()
+                .map(|entry| entry.into_buf()),
+            Some(&mut [1, 1, 1, 1][..])
+        );
+        assert_eq!(
+            storage
+                .iter_from(&bm2)
+                .await
+                .unwrap()
+                .next(&mut buf)
+                .await
+                .unwrap()
+                .map(|entry| entry.into_buf()),
+            Some(&mut [2, 2, 2, 2][..])
+        );
+        assert_eq!(
+            storage
+                .iter_from(&bm3)
+                .await
+                .unwrap()
+                .next(&mut buf)
+                .await
+                .unwrap()
+                .map(|entry| entry.into_buf()),
+            None
+        );
+
+        storage.destroy_bookmark(bm0);
+        storage.destroy_bookmark(bm1);
+        storage.destroy_bookmark(bm2);
+        storage.destroy_bookmark(bm3);
+    }
+
+    #[test]
+    async fn bookmarks_full() {
+        let mut storage = QueueStorage::new(
+            mock_flash::MockFlashBase::<1, 4, 1024>::new(WriteCountCheck::Twice, None, true),
+            QueueConfig::new(0x0000..0x1000),
+            BookmarksCache::<2, _, _>::new(Cache::new_uncached()),
+        );
+
+        let mut iter = storage.iter().await.unwrap();
+        let _ = iter.bookmark().unwrap();
+        let _ = iter.bookmark().unwrap();
+        assert_matches!(iter.bookmark(), None);
+    }
+
+    #[test]
+    async fn bookmarks_invalidated_after_erase_all() {
+        let mut storage = QueueStorage::new(
+            mock_flash::MockFlashBase::<1, 4, 1024>::new(WriteCountCheck::Twice, None, true),
+            QueueConfig::new(0x0000..0x1000),
+            BookmarksCache::<2, _, _>::new(Cache::new_uncached()),
+        );
+
+        let mut iter = storage.iter().await.unwrap();
+        let bm = iter.bookmark().unwrap();
+
+        storage.erase_all().await.unwrap();
+
+        assert_matches!(storage.iter_from(&bm).await, Err(Error::BookmarkExpired));
+    }
+
+    #[test]
+    async fn bookmarks_invalidated_after_pop() {
+        let mut storage = QueueStorage::new(
+            mock_flash::MockFlashBase::<1, 4, 1024>::new(WriteCountCheck::Twice, None, true),
+            QueueConfig::new(0x0000..0x1000),
+            BookmarksCache::<2, _, _>::new(Cache::new_uncached()),
+        );
+
+        let mut buf = [0; 4];
+
+        storage.push(&[0, 0, 0, 0], false).await.unwrap();
+
+        let mut iter = storage.iter().await.unwrap();
+        let bm = iter.bookmark().unwrap();
+        iter.next(&mut buf)
+            .await
+            .unwrap()
+            .unwrap()
+            .pop()
+            .await
+            .unwrap();
+
+        assert_matches!(storage.iter_from(&bm).await, Err(Error::BookmarkExpired));
+    }
+
+    #[test]
+    async fn bookmarks_invalidated_after_overwrite_push() {
+        let mut storage = QueueStorage::new(
+            mock_flash::MockFlashBase::<1, 4, 1024>::new(WriteCountCheck::Twice, None, true),
+            QueueConfig::new(0x0000..0x1000),
+            BookmarksCache::<2, _, _>::new(Cache::new_uncached()),
+        );
+
+        storage.push(&[0, 0, 0, 0], false).await.unwrap();
+
+        let mut iter = storage.iter().await.unwrap();
+        let bm = iter.bookmark().unwrap();
+
+        while !matches!(
+            storage.push(&[1; 128], false).await,
+            Err(Error::FullStorage)
+        ) {}
+        storage.push(&[1; 128], true).await.unwrap();
+
+        assert_matches!(storage.iter_from(&bm).await, Err(Error::BookmarkExpired));
     }
 }

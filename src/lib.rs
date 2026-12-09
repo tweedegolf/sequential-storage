@@ -412,11 +412,11 @@ impl<S: NorFlash, C: CacheImpl<KEY>, KEY> GenericStorage<S, C, KEY> {
     }
 
     pub(crate) fn page_data_start_address(&self, page_index: usize) -> u32 {
-        calculate_page_address::<S>(self.flash_range.clone(), page_index) + S::WORD_SIZE as u32
+        page_data_start_address::<S>(self.flash_range.clone(), page_index)
     }
 
     pub(crate) fn page_data_end_address(&self, page_index: usize) -> u32 {
-        calculate_page_end_address::<S>(self.flash_range.clone(), page_index) - S::WORD_SIZE as u32
+        page_data_end_address::<S>(self.flash_range.clone(), page_index)
     }
 
     pub(crate) fn iter_page_items(&self, page_index: usize) -> item::ItemIter {
@@ -425,6 +425,20 @@ impl<S: NorFlash, C: CacheImpl<KEY>, KEY> GenericStorage<S, C, KEY> {
             self.page_data_end_address(page_index),
         )
     }
+}
+
+pub(crate) fn page_data_start_address<S: NorFlash>(
+    flash_range: Range<u32>,
+    page_index: usize,
+) -> u32 {
+    calculate_page_address::<S>(flash_range, page_index) + S::WORD_SIZE as u32
+}
+
+pub(crate) fn page_data_end_address<S: NorFlash>(
+    flash_range: Range<u32>,
+    page_index: usize,
+) -> u32 {
+    calculate_page_end_address::<S>(flash_range, page_index) - S::WORD_SIZE as u32
 }
 
 /// Round up the the given number to align with the wordsize of the flash.
@@ -453,7 +467,10 @@ const fn round_down_to_alignment_usize<S: NorFlash>(value: usize) -> usize {
 }
 
 /// Calculate the first address of the given page
-const fn calculate_page_address<S: NorFlash>(flash_range: Range<u32>, page_index: usize) -> u32 {
+pub(crate) const fn calculate_page_address<S: NorFlash>(
+    flash_range: Range<u32>,
+    page_index: usize,
+) -> u32 {
     flash_range.start + (S::ERASE_SIZE * page_index) as u32
 }
 
@@ -466,7 +483,10 @@ const fn calculate_page_end_address<S: NorFlash>(
 }
 
 /// Get the page index from any address located inside that page
-const fn calculate_page_index<S: NorFlash>(flash_range: Range<u32>, address: u32) -> usize {
+pub(crate) const fn calculate_page_index<S: NorFlash>(
+    flash_range: Range<u32>,
+    address: u32,
+) -> usize {
     (address - flash_range.start) as usize / S::ERASE_SIZE
 }
 
@@ -559,6 +579,8 @@ pub enum Error<S> {
     ///
     /// See the readme for more info about the constraints on item sizes.
     ItemTooBig,
+    /// The bookmark points to an item that no longer exists
+    BookmarkExpired,
 }
 
 impl<S> From<SerializationError> for Error<S> {
@@ -588,7 +610,7 @@ where
             Error::Storage { value, .. } => write!(f, "storage error: {value}"),
             Error::FullStorage => write!(f, "storage is full"),
             #[cfg(not(feature = "_test"))]
-            Error::Corrupted { .. } => write!(f, "Storage is corrupted"),
+            Error::Corrupted { .. } => write!(f, "storage is corrupted"),
             #[cfg(feature = "_test")]
             Error::Corrupted { backtrace } => write!(f, "storage is corrupted\n{backtrace}"),
             #[cfg(not(feature = "_test"))]
@@ -602,6 +624,9 @@ where
             ),
             Error::SerializationError(value) => write!(f, "map value error: {value}"),
             Error::ItemTooBig => write!(f, "the item is too big to fit in the flash"),
+            Error::BookmarkExpired => {
+                write!(f, "the bookmark points to an item that no longer exists")
+            }
         }
     }
 }
