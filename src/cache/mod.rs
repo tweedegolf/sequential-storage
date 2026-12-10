@@ -17,6 +17,7 @@ use page_states::PageStatesCache;
 pub mod key_pointers;
 pub mod page_pointers;
 pub mod page_states;
+pub mod queue_bookmarks;
 
 mod tests;
 
@@ -35,7 +36,13 @@ pub(crate) trait SealedCacheImpl {
     ///
     /// The dirty flag should be true if the page state is actually going to be changed.
     /// Keep it false if we're only discovering the state.
-    fn notice_page_state(&mut self, page_index: usize, new_state: PageState, dirty: bool);
+    fn notice_page_state<S: NorFlash>(
+        &mut self,
+        page_index: usize,
+        new_state: PageState,
+        flash_range: Range<u32>,
+        dirty: bool,
+    );
 
     /// Get the cached address of the first non-erased item in the requested page.
     ///
@@ -156,7 +163,13 @@ impl<PAGE: PageStatesCache, POINTERS: PagePointersCache, KEYS: KeyPointersCache<
     ///
     /// The dirty flag should be true if the page state is actually going to be changed.
     /// Keep it false if we're only discovering the state.
-    fn notice_page_state(&mut self, page_index: usize, new_state: PageState, dirty: bool) {
+    fn notice_page_state<S: NorFlash>(
+        &mut self,
+        page_index: usize,
+        new_state: PageState,
+        _flash_range: Range<u32>,
+        dirty: bool,
+    ) {
         if dirty {
             self.mark_dirty();
         }
@@ -250,8 +263,14 @@ impl<T: SealedCacheImpl> SealedCacheImpl for &mut T {
         T::get_page_state(self, page_index)
     }
 
-    fn notice_page_state(&mut self, page_index: usize, new_state: PageState, dirty: bool) {
-        T::notice_page_state(self, page_index, new_state, dirty);
+    fn notice_page_state<S: NorFlash>(
+        &mut self,
+        page_index: usize,
+        new_state: PageState,
+        flash_range: Range<u32>,
+        dirty: bool,
+    ) {
+        T::notice_page_state::<S>(self, page_index, new_state, flash_range, dirty);
     }
 
     fn first_item_after_erased(&mut self, page_index: usize) -> Option<u32> {
