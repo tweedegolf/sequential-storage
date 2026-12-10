@@ -9,6 +9,7 @@
 - `Cache::new` can now be called in const contexts
 - The map `fetch_all_items` now correctly calls the repair function in case of corruption
 - `erase_all` now invalidates the cache. Before, data stored after an `erase_all` with a cache in use could get lost
+- Add a bookmarking feature to the queue iterator, which allows you to start iterating from a preeviously made bookmark instead of from the start
 
 ## 8.0.2 - 01-10-26
 

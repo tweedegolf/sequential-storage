@@ -1,3 +1,5 @@
+//! Implementation for the [`Bookmark`] system for queues
+
 use core::marker::PhantomData;
 
 use embedded_storage_async::nor_flash::NorFlash;
@@ -8,6 +10,10 @@ use crate::{
     queue::NextAddress,
 };
 
+/// A cache wrapper that allows the creation of [`Bookmark`]s.
+/// The `N` const generic is the amount of active bookmarks the cache is able to track.
+///
+/// All other cache properties are from the inner cache.
 pub struct BookmarksCache<const N: usize, C: CacheImpl<KEY>, KEY> {
     inner: C,
     bookmark_slots: [BookmarkSlot; N],
@@ -15,6 +21,7 @@ pub struct BookmarksCache<const N: usize, C: CacheImpl<KEY>, KEY> {
 }
 
 impl<const N: usize, C: CacheImpl<KEY>, KEY> BookmarksCache<N, C, KEY> {
+    /// Create a new instance that wraps the given cache
     pub const fn new(inner: C) -> Self {
         Self {
             inner,
@@ -24,6 +31,17 @@ impl<const N: usize, C: CacheImpl<KEY>, KEY> BookmarksCache<N, C, KEY> {
     }
 }
 
+/// A bookmark that keeps track of a position in the queue.
+///
+/// Create a bookmark using [`iter.bookmark`](crate::queue::QueueIterator::bookmark).
+///
+/// After you're done with a bookmark, you need to manually destroy it using [`destroy_bookmark`](crate::queue::QueueStorage::destroy_bookmark)
+/// to signal to the cache that the bookmark slot is ready to be reused. Dropping the bookmark is fine, but the slot won't be freed.
+///
+/// <div class="warning">
+/// A bookmark is only valid for the storage it was created from.
+/// If you're using multiple storage instances, take extra care to not mix the bookmarks or you might read corrupted data.
+/// </div>
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Bookmark {
@@ -48,6 +66,9 @@ enum BookmarkSlot {
 }
 
 #[allow(private_bounds)]
+/// A [CacheImpl] that also carries bookmark info.
+///
+/// Implemented by [BookmarksCache].
 pub trait BookmarksCacheImpl: SealedBookmarksCacheImpl {}
 pub(crate) trait SealedBookmarksCacheImpl {
     fn create_bookmark(&mut self, item_address: NextAddress) -> Option<Bookmark>;
